@@ -2,7 +2,7 @@
 
 const { tspl } = require('@matteo.collina/tspl')
 const { test, after } = require('node:test')
-const { EventEmitter } = require('node:events')
+const { EventEmitter, once } = require('node:events')
 const { createServer } = require('node:http')
 const net = require('node:net')
 const {
@@ -1361,6 +1361,73 @@ test('pool destroyed', async (t) => {
       t.ok(err instanceof errors.ClientDestroyedError)
     })
   })
+
+  await t.completed
+})
+
+test('a body error rejects a request that waits in the pool queue', async (t) => {
+  t = tspl(t, { plan: 4 })
+
+  let finishFirst
+  const server = createServer({ joinDuplicateHeaders: true }, (req, res) => {
+    if (req.url === '/first') {
+      finishFirst = () => res.end('first')
+    } else {
+      res.end('last')
+    }
+  })
+  after(() => server.close())
+  await once(server.listen(0), 'listening')
+
+  const pool = new Pool(`http://localhost:${server.address().port}`, {
+    connections: 1,
+    pipelining: 1
+  })
+  after(() => pool.destroy())
+
+  const first = pool.request({ path: '/first', method: 'GET' })
+  await once(server, 'request')
+
+  const body = new Readable({ read () {} })
+  const upload = pool.request({ path: '/upload', method: 'POST', body })
+  const last = pool.request({ path: '/last', method: 'GET' })
+  t.strictEqual(pool.stats.queued, 2)
+
+  const err = new Error('source failed')
+  body.destroy(err)
+  await t.rejects(upload, err)
+
+  finishFirst()
+  t.strictEqual(await (await first).body.text(), 'first')
+  t.strictEqual(await (await last).body.text(), 'last')
+
+  await t.completed
+})
+
+test('a body error rejects a request that waits for ALPN', async (t) => {
+  t = tspl(t, { plan: 2 })
+
+  // Accepts connections, but never answers the TLS handshake.
+  const sockets = []
+  const server = net.createServer((socket) => sockets.push(socket))
+  after(() => {
+    sockets.forEach((socket) => socket.destroy())
+    server.close()
+  })
+  await once(server.listen(0), 'listening')
+
+  const pool = new Pool(`https://localhost:${server.address().port}`)
+  after(() => pool.destroy())
+
+  pool.request({ path: '/', method: 'GET' }).catch(() => {})
+
+  const body = new Readable({ read () {} })
+  const upload = pool.request({ path: '/', method: 'POST', body })
+  t.strictEqual(pool.stats.queued, 1)
+
+  const err = new Error('source failed')
+  body.destroy(err)
+  await t.rejects(upload, err)
 
   await t.completed
 })
